@@ -32,8 +32,8 @@ example = {
 
 """
 
-
 import operator
+
 
 class AST:
     """
@@ -226,3 +226,113 @@ class AST:
         left = self.orm_query_handler.execute(eval[0]) or 0
         right = self.orm_query_handler.execute(eval[1]) or 0
         return True, op(left, right)
+
+
+class DAG:
+    """
+    A separate class that orchestrates the AST execution in a
+    Directed Acyclic Graph manner without modifying the AST class.
+    """
+
+    def __init__(self, config, orm_handler=None, instance=None):
+        self.config = config
+        self.orm_handler = orm_handler
+        self.instance = instance
+        self.results_cache = {}  # Map of node_id to its evaluated result
+
+    def _get_node_id(self, expr):
+        # Using id() as a unique identifier for dictionary objects in the tree
+        return id(expr)
+
+    def flatten_dependencies(self, expr):
+        """
+        Post-order traversal to ensure children (dependencies)
+        are added to the list before the parent.
+        """
+        nodes = []
+
+        # Get the operator and data
+        op = next(iter(expr))
+        data = expr[op]
+
+        # Look for nested expressions in 'eval'
+        eval_part = data.get("eval")
+        if isinstance(eval_part, list):
+            for item in eval_part:
+                if isinstance(item, dict):
+                    nodes.extend(self.flatten_dependencies(item))
+        elif isinstance(eval_part, dict):
+            nodes.extend(self.flatten_dependencies(eval_part))
+
+        # Add current node after children (Bottom-Up)
+        nodes.append(expr)
+        return nodes
+
+    def execute(self):
+        """
+        Executes the flattened nodes.
+        Replaces nested dicts with pre-computed values before calling AST.
+        """
+        # 1. Convert Tree to a flat list of dependencies
+        # This naturally creates our "Graph" execution order
+        execution_queue = self.flatten_dependencies(self.config)
+
+        last_result = None
+
+        for node in execution_queue:
+            node_id = self._get_node_id(node)
+            operator = next(iter(node))
+            original_data = node[operator]
+
+            # 2. Preparation: Replace nested dicts with actual values
+            # from our results_cache so the AST class doesn't have to recurse.
+            prepared_data = original_data.copy()
+            eval_val = prepared_data.get("eval")
+
+            if isinstance(eval_val, list):
+                prepared_data["eval"] = [
+                    self.results_cache[id(i)] if isinstance(i, dict) else i
+                    for i in eval_val
+                ]
+            elif isinstance(eval_val, dict):
+                prepared_data["eval"] = self.results_cache[id(eval_val)]
+
+            # 3. Execution: Hand off the "flat" node to your existing AST class
+            # Since we replaced dicts with values, AST._subexpression won't be triggered.
+            executor = AST(operator, prepared_data, self.instance)
+            executor.orm_query_handler = self.orm_handler
+
+            # evaluate() returns (bool/value, raw_value)
+            res, _ = executor.evaluate()
+
+            # Store result for parent nodes to use
+            self.results_cache[node_id] = res
+            last_result = res
+
+        return last_result
+
+
+class MockHandler:
+    def execute(self, val):
+        data = {"Invoice.total": 1500, "Invoice.tax": 300, "Invoice.status": "Active"}
+        return data.get(val, 0)
+
+
+config = {
+    "and": {
+        "eval": [
+            {"eq": {"eval": "Invoice.status", "value": "Active"}},
+            {
+                "gt": {
+                    "eval": {"minus": {"eval": ["Invoice.total", "Invoice.tax"]}},
+                    "value": 1000,
+                }
+            },
+        ]
+    }
+}
+
+# Run it
+dag = DAG(config, orm_handler=MockHandler())
+result = dag.execute()
+print(f"Final Result: {result}")  # Output: True
